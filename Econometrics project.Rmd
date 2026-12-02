@@ -1,0 +1,488 @@
+```{r}
+# ==============================================================================
+# Poverty and unemployment: state-year panel and fixed-effects regressions
+# Replicates and extends Bitler & Hoynes (2014), NBER Working Paper 19449
+#
+# Data: IPUMS-CPS March ASEC (extract cps_00002) + BLS state annual averages
+# ==============================================================================
+
+library(tidyverse)
+library(readxl)
+library(fixest)
+
+setwd("/Users/huzaifacheema/Downloads/project econometrics")
+
+USE_RAW <- FALSE
+
+
+if (USE_RAW) {
+  library(ipumsr)
+  ddi <- read_ipums_ddi("cps_00002.xml")
+
+  keep_asec <- function(x, pos) {
+    x %>%
+      filter(MONTH == 3, is.na(ASECFLAG) | ASECFLAG != 2) %>%
+      select(YEAR, STATEFIP, ASECWT, AGE, OFFPOV, SPMPOV) %>%
+      mutate(across(everything(), as.numeric))
+  }
+
+  persons <- read_ipums_micro_chunked(
+    ddi,
+    callback   = IpumsDataFrameCallback$new(keep_asec),
+    chunk_size = 200000,
+    verbose    = FALSE
+  )
+} else {
+  persons <- read_csv("asec_persons.csv.gz", show_col_types = FALSE) %>%
+    rename_with(toupper) %>%
+    select(YEAR, STATEFIP, ASECWT, AGE, OFFPOV, SPMPOV)
+}
+
+cat("Person records read:", nrow(persons), "\n")   # expect about 6.6 million
+
+
+# ---- 2. Read the BLS state unemployment data --------------------------------
+bls <- read_excel("staadata.xlsx", skip = 8, col_names = FALSE, col_types = "text")
+names(bls)[1:10] <- c("fips", "state", "year_raw", "cnp", "lf", "lfpr",
+                      "emp", "epop", "unemp", "ur")
+
+bls <- bls %>%
+  filter(str_detect(fips, "^[0-9]{2}$")) %>%          # 50 states + DC only
+  mutate(
+    statefip       = as.integer(fips),
+    income_year    = as.integer(substr(year_raw, 1, 4)),
+    ur             = as.numeric(ur),                   # unemployment rate (%)
+    epop           = as.numeric(epop),                 # employment-to-population (%)
+    flag_2025_11mo = as.integer(str_detect(year_raw, "\\(1\\)"))  # 2025 = 11-month average
+  ) %>%
+  select(statefip, state, income_year, ur, epop, flag_2025_11mo)
+
+stopifnot(nrow(bls) == 51 * 50)   # 51 areas x 50 years (1976-2025)
+
+
+# ---- 3. Build the state-year panel --------------------------
+
+panel <- persons %>%
+  mutate(income_year = YEAR - 1) %>%
+  filter(AGE < 65) %>%
+  group_by(income_year, STATEFIP) %>%
+  summarise(
+    pov_official = 100 * sum(ASECWT[OFFPOV == 1]) / sum(ASECWT[OFFPOV %in% c(1, 2)]),
+    pov_spm      = 100 * sum(ASECWT[SPMPOV == 1]) / sum(ASECWT[SPMPOV %in% c(0, 1)]),
+    n_persons    = n(),
+    wsum         = sum(ASECWT),
+    .groups = "drop"
+  ) %>%
+  rename(statefip = STATEFIP) %>%
+  left_join(bls, by = c("statefip", "income_year"))
+
+stopifnot(nrow(panel) == 1938, !any(is.na(panel$ur)))   # 51 areas x 38 years
+write_csv(panel, "state_year_panel_R.csv")
+
+
+# ---- 4. Summary statistics (means table) ------------------------------------
+summary_table <- panel %>%
+  summarise(across(
+    c(pov_official, pov_spm, ur, epop, n_persons),
+    list(mean = ~mean(.x), sd = ~sd(.x), min = ~min(.x), max = ~max(.x))
+  )) %>%
+  pivot_longer(everything(),
+               names_to = c("variable", "stat"),
+               names_pattern = "(.*)_(mean|sd|min|max)") %>%
+  pivot_wider(names_from = stat, values_from = value) %>%
+  mutate(across(where(is.numeric), ~round(.x, 2)))
+
+print(summary_table)
+write_csv(summary_table, "summary_stats_R.csv")
+
+
+# ---- 5. Sanity check: national series ---------------------------------------
+national <- panel %>%
+  group_by(income_year) %>%
+  summarise(
+    official = weighted.mean(pov_official, wsum),
+    spm      = weighted.mean(pov_spm, wsum),
+    ur       = weighted.mean(ur, wsum)
+  )
+print(national, n = Inf)
+
+
+# ---- 6. Regressions -------------------------
+
+d <- panel %>%
+  mutate(
+    post2012 = as.integer(income_year >= 2013),
+    covid    = as.integer(income_year %in% c(2020, 2021)),
+    ur_post  = ur * post2012,     # does the link change after 2012?
+    ur_covid = ur * covid         # does it change in the COVID years?
+  )
+
+d_to2012  <- filter(d, income_year <= 2012)
+d_nocovid <- filter(d, !income_year %in% c(2020, 2021))
+
+# A. Replication window (1988-2012), close to the paper's period
+m1 <- feols(pov_official ~ ur | statefip + income_year, data = d_to2012,
+            weights = ~wsum, cluster = ~statefip)
+m2 <- feols(pov_spm ~ ur | statefip + income_year, data = d_to2012,
+            weights = ~wsum, cluster = ~statefip)
+
+# B. Extension to the full sample (1988-2025)
+m3 <- feols(pov_official ~ ur | statefip + income_year, data = d,
+            weights = ~wsum, cluster = ~statefip)
+m4 <- feols(pov_spm ~ ur | statefip + income_year, data = d,
+            weights = ~wsum, cluster = ~statefip)
+
+# C. Full sample without the COVID years (2020-2021)
+m5 <- feols(pov_official ~ ur | statefip + income_year, data = d_nocovid,
+            weights = ~wsum, cluster = ~statefip)
+m6 <- feols(pov_spm ~ ur | statefip + income_year, data = d_nocovid,
+            weights = ~wsum, cluster = ~statefip)
+
+m7 <- feols(pov_official ~ ur + ur_post + ur_covid | statefip + income_year,
+            data = d, weights = ~wsum, cluster = ~statefip)
+m8 <- feols(pov_spm ~ ur + ur_post + ur_covid | statefip + income_year,
+            data = d, weights = ~wsum, cluster = ~statefip)
+
+etable(m1, m2, m3, m4, m5, m6)   
+etable(m7, m8)  
+
+# ---- 7. Graphs -------------------------------
+
+theme_set(theme_minimal(base_size = 12))
+
+# Recession shading by INCOME year (approximate NBER dating):
+# 1990-91, 2001, 2007-09, 2020
+recessions <- tibble(
+  start = c(1990, 2001, 2007, 2020) - 0.5,
+  end   = c(1991, 2001, 2009, 2020) + 0.5
+)
+
+# ---- Graph 1: national trends over time --------------------------------------
+nat_long <- national %>%
+  pivot_longer(c(official, spm, ur), names_to = "series", values_to = "value") %>%
+  mutate(
+    panel  = if_else(series == "ur", "Unemployment rate (%)",
+                     "Poverty rate, non-elderly (%)"),
+    series = recode(series, official = "Official poverty",
+                    spm = "SPM poverty", ur = "Unemployment rate")
+  )
+
+g1 <- ggplot(nat_long) +
+  geom_rect(data = recessions,
+            aes(xmin = start, xmax = end, ymin = -Inf, ymax = Inf),
+            fill = "grey80", alpha = 0.6, inherit.aes = FALSE) +
+  geom_line(aes(income_year, value, color = series), linewidth = 1) +
+  facet_wrap(~panel, ncol = 1, scales = "free_y") +
+  scale_color_manual(values = c("Official poverty" = "#1b6ca8",
+                                "SPM poverty" = "#d1495b",
+                                "Unemployment rate" = "black")) +
+  labs(title = "Poverty and unemployment, 1988-2025",
+       subtitle = "Grey bars = recession years (approximate)",
+       x = "Income year", y = NULL, color = NULL,
+       caption = "Source: IPUMS-CPS March ASEC; BLS LAUS. Note: 2025 unemployment is an 11-month average.")
+print(g1)
+ggsave("fig1_national_trends.png", g1, width = 8, height = 6, dpi = 300)
+
+# ---- Graph 2: raw scatterplot, poverty vs. unemployment ----------------------
+# Each dot is one state in one year (dot size = population weight).
+g2 <- ggplot(d, aes(ur, pov_official)) +
+  geom_point(aes(size = wsum), alpha = 0.35, show.legend = FALSE) +
+  geom_smooth(aes(weight = wsum), method = "lm", formula = y ~ x,
+              se = FALSE, color = "#d1495b") +
+  scale_size(range = c(0.5, 3)) +
+  labs(title = "Official poverty vs. unemployment, state-years",
+       x = "State unemployment rate (%)",
+       y = "Non-elderly official poverty rate (%)")
+print(g2)
+ggsave("fig2_scatter_raw.png", g2, width = 7, height = 5, dpi = 300)
+
+# ---- Graph 3: scatterplot AFTER removing state and year fixed effects --------
+# This is the variation the regression actually uses. The line's slope equals the
+# regression coefficient on ur (m3 for official, m4 for SPM).
+res <- function(v) {
+  resid(feols(as.formula(paste(v, "~ 1 | statefip + income_year")),
+              data = d, weights = ~wsum))
+}
+within_df <- tibble(
+  ur_res   = res("ur"),
+  Official = res("pov_official"),
+  SPM      = res("pov_spm"),
+  wsum     = d$wsum
+) %>%
+  pivot_longer(c(Official, SPM), names_to = "measure", values_to = "pov_res")
+
+g3 <- ggplot(within_df, aes(ur_res, pov_res)) +
+  geom_point(aes(size = wsum), alpha = 0.3, show.legend = FALSE) +
+  geom_smooth(aes(weight = wsum), method = "lm", formula = y ~ x,
+              se = FALSE, color = "#d1495b") +
+  facet_wrap(~measure) +
+  scale_size(range = c(0.5, 3)) +
+  labs(title = "Within-state, within-year variation",
+       subtitle = "Both variables with state and year fixed effects removed",
+       x = "Unemployment rate (residual, points)",
+       y = "Poverty rate (residual, points)")
+print(g3)
+ggsave("fig3_scatter_within.png", g3, width = 8, height = 4.5, dpi = 300)
+
+# ---- Graph 4: unemployment-poverty slope by period ---------------------------
+# Re-estimates the regression with a separate slope for each period.
+periods <- c("1988-2012", "2013-2019", "2020-2021", "2022-2025")
+d <- d %>%
+  mutate(period = case_when(
+    income_year <= 2012 ~ periods[1],
+    income_year <= 2019 ~ periods[2],
+    income_year <= 2021 ~ periods[3],
+    TRUE                ~ periods[4]
+  ))
+for (i in seq_along(periods)) {
+  d[[paste0("ur_p", i)]] <- d$ur * (d$period == periods[i])
+}
+
+period_slopes <- function(y, label) {
+  m  <- feols(as.formula(paste(y, "~ ur_p1 + ur_p2 + ur_p3 + ur_p4 | statefip + income_year")),
+              data = d, weights = ~wsum, cluster = ~statefip)
+  ct <- as.data.frame(coeftable(m))
+  tibble(measure = label, period = periods, est = ct$Estimate, se = ct[["Std. Error"]])
+}
+slopes <- bind_rows(period_slopes("pov_official", "Official poverty"),
+                    period_slopes("pov_spm", "SPM poverty")) %>%
+  mutate(lo = est - 1.96 * se, hi = est + 1.96 * se)
+print(slopes)
+
+g4 <- ggplot(slopes, aes(period, est, color = measure)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.4)) +
+  scale_color_manual(values = c("Official poverty" = "#1b6ca8", "SPM poverty" = "#d1495b")) +
+  labs(title = "Effect of a 1-point rise in unemployment on poverty, by period",
+       subtitle = "Points = estimates; bars = 95% confidence intervals (state-clustered)",
+       x = NULL, y = "Percentage-point change in poverty", color = NULL,
+       caption = "State and year fixed effects, population-weighted. 2020-2021 rests on only two years.")
+print(g4)
+ggsave("fig4_slopes_by_period.png", g4, width = 8, height = 5, dpi = 300)
+
+# ---- Graph 5: Great Recession, state by state (2007 -> 2010) -----------------
+gr <- d %>%
+  filter(income_year %in% c(2007, 2010)) %>%
+  select(state, income_year, ur, pov_official) %>%
+  pivot_wider(names_from = income_year, values_from = c(ur, pov_official)) %>%
+  mutate(d_ur  = ur_2010 - ur_2007,
+         d_pov = pov_official_2010 - pov_official_2007)
+
+g5 <- ggplot(gr, aes(d_ur, d_pov, label = state)) +
+  geom_smooth(method = "lm", formula = y ~ x, se = FALSE, color = "grey50") +
+  geom_point(color = "#1b6ca8", size = 2) +
+  geom_text(check_overlap = TRUE, vjust = -0.8, size = 3) +
+  labs(title = "Great Recession: states with bigger job losses had bigger poverty increases",
+       x = "Change in unemployment rate, 2007 to 2010 (points)",
+       y = "Change in official poverty rate, 2007 to 2010 (points)")
+print(g5)
+ggsave("fig5_great_recession_states.png", g5, width = 9, height = 6, dpi = 300)
+
+cat("Saved: fig1_national_trends.png, fig2_scatter_raw.png, fig3_scatter_within.png,\n",
+    "       fig4_slopes_by_period.png, fig5_great_recession_states.png\n")
+
+# ---- 8. Individual-level regressions -----------------------------------------
+ind <- read_csv("asec_persons.csv.gz", show_col_types = FALSE,
+                col_select = c(year, statefip, asecwt, age, sex, race, hispan,
+                               marst, educ, offpov, spmpov)) %>%
+  filter(age >= 25, age <= 64) %>%
+  mutate(
+    income_year = year - 1,
+    poor_off = case_when(offpov == 1 ~ 100, offpov == 2 ~ 0, TRUE ~ NA_real_),
+    poor_spm = case_when(spmpov == 1 ~ 100, spmpov == 0 ~ 0, TRUE ~ NA_real_),
+    female   = as.integer(sex == 2),
+    age_grp  = case_when(age <= 34 ~ "25-34", age <= 44 ~ "35-44",
+                         age <= 54 ~ "45-54", TRUE ~ "55-64"),
+    ethnicity = case_when(hispan >= 100 & hispan <= 612 ~ "Hispanic",
+                          race == 100 ~ "White NH",
+                          race == 200 ~ "Black NH",
+                          race %in% c(650, 651, 652) ~ "Asian/PI NH",
+                          TRUE ~ "Other NH"),
+    # Grade 12 without a diploma (code 71) counts as less than high school
+    educ_grp = case_when(educ >= 2 & (educ <= 60 | educ == 71) ~ "Less than HS",
+                         educ %in% c(70, 72, 73)               ~ "HS diploma",
+                         educ >= 80  & educ <= 100             ~ "Some college",
+                         educ >= 110 & educ <= 125             ~ "BA or more",
+                         TRUE ~ NA_character_),
+    marital = case_when(marst %in% c(1, 2)       ~ "Married",
+                        marst %in% c(3, 4, 5, 7) ~ "Sep/Div/Wid",
+                        marst == 6               ~ "Never married",
+                        TRUE ~ NA_character_)
+  ) %>%
+  left_join(select(bls, statefip, income_year, ur), by = c("statefip", "income_year")) %>%
+  filter(!is.na(poor_off), !is.na(poor_spm), !is.na(educ_grp),
+         !is.na(marital), !is.na(ur)) %>%
+  mutate(
+    # The first level of each factor is the reference group
+    age_grp   = factor(age_grp, levels = c("25-34", "35-44", "45-54", "55-64")),
+    ethnicity = factor(ethnicity, levels = c("White NH", "Black NH", "Hispanic",
+                                             "Asian/PI NH", "Other NH")),
+    educ_grp  = factor(educ_grp, levels = c("Less than HS", "HS diploma",
+                                            "Some college", "BA or more")),
+    marital   = factor(marital, levels = c("Married", "Sep/Div/Wid", "Never married")),
+    # Interactions of unemployment with groups
+    ur_hs  = ur * (educ_grp == "HS diploma"),
+    ur_sc  = ur * (educ_grp == "Some college"),
+    ur_ba  = ur * (educ_grp == "BA or more"),
+    ur_e1  = ur * (educ_grp == "Less than HS"),     # separate slope for each group
+    ur_e2  = ur * (educ_grp == "HS diploma"),
+    ur_e3  = ur * (educ_grp == "Some college"),
+    ur_e4  = ur * (educ_grp == "BA or more"),
+    ur_fem   = ur * female,
+    ur_post  = ur * (income_year >= 2013),
+    ur_covid = ur * (income_year %in% c(2020, 2021))
+  )
+
+cat("Individuals (adults 25-64):", nrow(ind), "\n")                       # expect 3,389,873
+cat("Weighted % poor, official:", round(weighted.mean(ind$poor_off, ind$asecwt), 2),
+    " SPM:", round(weighted.mean(ind$poor_spm, ind$asecwt), 2), "\n")     # expect 10.24, 11.44
+
+# Helper: runs  outcome ~ rhs | state FE + year FE, weighted, clustered by state
+ctrl <- "female + age_grp + ethnicity + educ_grp + marital"
+est <- function(y, rhs) {
+  feols(as.formula(paste(y, "~", rhs, "| statefip + income_year")),
+        data = ind, weights = ~asecwt, cluster = ~statefip)
+}
+
+# A. Does adding person characteristics change the unemployment effect?
+i1 <- est("poor_off", "ur")
+i2 <- est("poor_off", paste("ur +", ctrl))
+i3 <- est("poor_spm", "ur")
+i4 <- est("poor_spm", paste("ur +", ctrl))
+etable(i1, i2, i3, i4, keep = "^ur")
+
+# B. Who is hurt most? Unemployment effect by education
+#    (i5/i6: slope for less-than-HS plus the DIFFERENCE for each other group)
+i5 <- est("poor_off", paste("ur + ur_hs + ur_sc + ur_ba +", ctrl))
+i6 <- est("poor_spm", paste("ur + ur_hs + ur_sc + ur_ba +", ctrl))
+etable(i5, i6, keep = "^ur")
+
+# Joint hypothesis test: are the slopes equal across education groups?
+# (H0: the three interaction coefficients are all zero)
+wald(i5, keep = "^ur_")
+wald(i6, keep = "^ur_")
+
+# C. The same model written as a separate slope for each education group
+i7 <- est("poor_off", paste("ur_e1 + ur_e2 + ur_e3 + ur_e4 +", ctrl))
+i8 <- est("poor_spm", paste("ur_e1 + ur_e2 + ur_e3 + ur_e4 +", ctrl))
+etable(i7, i8, keep = "^ur")
+
+# D. Does the effect differ by sex?
+i9  <- est("poor_off", paste("ur + ur_fem +", ctrl))
+i10 <- est("poor_spm", paste("ur + ur_fem +", ctrl))
+etable(i9, i10, keep = "^ur")
+
+# E. Did the effect change after 2012 or in the COVID years?
+i11 <- est("poor_off", paste("ur + ur_post + ur_covid +", ctrl))
+i12 <- est("poor_spm", paste("ur + ur_post + ur_covid +", ctrl))
+etable(i11, i12, keep = "^ur")
+
+# ---- Graph 6: unemployment effect by education group -------------------------
+edu_names <- c("Less than HS", "HS diploma", "Some college", "BA or more")
+edu_slopes <- function(m, label) {
+  ct <- as.data.frame(coeftable(m))
+  ct <- ct[grepl("^ur_e", rownames(ct)), ]
+  tibble(measure = label,
+         group   = factor(edu_names, levels = edu_names),
+         est     = ct$Estimate,
+         se      = ct[["Std. Error"]])
+}
+g6_data <- bind_rows(edu_slopes(i7, "Official poverty"),
+                     edu_slopes(i8, "SPM poverty")) %>%
+  mutate(lo = est - 1.96 * se, hi = est + 1.96 * se)
+
+g6 <- ggplot(g6_data, aes(group, est, color = measure)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.4)) +
+  scale_color_manual(values = c("Official poverty" = "#1b6ca8", "SPM poverty" = "#d1495b")) +
+  labs(title = "Effect of a 1-point rise in unemployment on an adult's chance of being poor",
+       subtitle = "By education; 95% confidence intervals, standard errors clustered by state",
+       x = NULL, y = "Percentage-point change in probability of poverty", color = NULL,
+       caption = "Adults 25-64; state and year fixed effects; controls for sex, age, race/ethnicity, marital status.")
+print(g6)
+ggsave("fig6_slopes_by_education.png", g6, width = 8, height = 5, dpi = 300)
+
+#Advance TECHNIQUE
+bls_dyn <- bls %>%
+  arrange(statefip, income_year) %>%
+  group_by(statefip) %>%
+  mutate(ur_lead2 = lead(ur, 2), ur_lead1 = lead(ur, 1),
+         ur_lag1  = lag(ur, 1),  ur_lag2  = lag(ur, 2),  ur_lag3 = lag(ur, 3)) %>%
+  ungroup() %>%
+  select(statefip, income_year, ur_lead2, ur_lead1, ur_lag1, ur_lag2, ur_lag3)
+
+dd <- d %>%
+  left_join(bls_dyn, by = c("statefip", "income_year")) %>%
+  filter(!is.na(ur_lead2))
+
+cat("Leads/lags sample:", nrow(dd), "state-years\n")
+
+dyn_terms <- "ur_lead2 + ur_lead1 + ur + ur_lag1 + ur_lag2 + ur_lag3"
+fit_static <- function(y, data) {
+  feols(as.formula(paste(y, "~ ur | statefip + income_year")),
+        data = data, weights = ~wsum, cluster = ~statefip)
+}
+fit_dyn <- function(y, data) {
+  feols(as.formula(paste(y, "~", dyn_terms, "| statefip + income_year")),
+        data = data, weights = ~wsum, cluster = ~statefip)
+}
+
+l1 <- fit_static("pov_official", dd)
+l2 <- fit_dyn("pov_official", dd)
+l3 <- fit_static("pov_spm", dd)
+l4 <- fit_dyn("pov_spm", dd)
+etable(l1, l2, l3, l4)
+
+wald(l2, keep = "lead")
+wald(l4, keep = "lead")
+
+wald(l2, keep = "lag")
+wald(l4, keep = "lag")
+
+cum_effect <- function(m, data = dd, terms = c("ur", "ur_lag1", "ur_lag2", "ur_lag3")) {
+  est  <- sum(coef(m)[terms])
+  se   <- sqrt(sum(vcov(m)[terms, terms]))
+  tval <- est / se
+  c(estimate = est, se = se, t = tval,
+    p = 2 * pt(-abs(tval), df = n_distinct(data$statefip) - 1))
+}
+print(round(rbind(official = cum_effect(l2), spm = cum_effect(l4)), 3))
+
+dd_nc <- filter(dd, !income_year %in% c(2020, 2021))
+l5 <- fit_dyn("pov_official", dd_nc)
+l6 <- fit_dyn("pov_spm", dd_nc)
+etable(l5, l6)
+wald(l5, keep = "lead")
+wald(l6, keep = "lead")
+print(round(rbind(official = cum_effect(l5, dd_nc), spm = cum_effect(l6, dd_nc)), 3))
+
+dyn_names  <- c("ur_lead2", "ur_lead1", "ur", "ur_lag1", "ur_lag2", "ur_lag3")
+dyn_labels <- c("2 years after", "1 year after", "same year",
+                "1 year before", "2 years before", "3 years before")
+dyn_coefs <- function(m, label) {
+  ct <- as.data.frame(coeftable(m))[dyn_names, ]
+  tibble(measure = label,
+         when = factor(dyn_labels, levels = dyn_labels),
+         est  = ct$Estimate,
+         se   = ct[["Std. Error"]])
+}
+g7_data <- bind_rows(dyn_coefs(l2, "Official poverty"), dyn_coefs(l4, "SPM poverty")) %>%
+  mutate(lo = est - 1.96 * se, hi = est + 1.96 * se)
+
+g7 <- ggplot(g7_data, aes(when, est, color = measure)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(xintercept = 2.5, linetype = "dotted", color = "grey50") +
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.5)) +
+  scale_color_manual(values = c("Official poverty" = "#1b6ca8", "SPM poverty" = "#d1495b")) +
+  labs(title = "Poverty and unemployment at different points in time",
+       subtitle = "Unemployment measured before or after the poverty year; 95% CIs, clustered by state",
+       x = "When unemployment is measured, relative to the poverty year",
+       y = "Percentage-point change in poverty per 1-point of unemployment",
+       color = NULL,
+       caption = "Left of the dotted line = FUTURE unemployment (should be near zero if unemployment is exogenous).")
+print(g7)
+ggsave("fig7_leads_lags.png", g7, width = 9, height = 5, dpi = 300)
+
+
+```
+
